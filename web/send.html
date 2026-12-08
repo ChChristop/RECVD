@@ -127,7 +127,7 @@ if (calib) {
   refresh();
   src = new FrameSource(box, +$('mode').value, 0x1234);
   $('mode').onchange = () => { refresh(); src = new FrameSource(box, +$('mode').value, 0x1234); prepared = false; };
-  document.querySelector('h1').textContent = 'CIMX 송신기 — 보정용 고정 화면';
+  document.querySelector('h1').textContent = 'RECVD 송신기 — 보정용 고정 화면';
 }
 
 // report display facts to the dev server log (field diagnostics)

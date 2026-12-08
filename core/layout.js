@@ -1,4 +1,4 @@
-// Frame geometry for CIMX v2. Several frame sizes ("modes"); each mode is shown
+// Frame geometry for RECVD (format v2). Several frame sizes ("modes"); each mode is shown
 // 1:1 on a screen of that resolution. Cell format is identical across modes.
 export const VERSION = 2;
 export const MAGIC = 0xc7;
