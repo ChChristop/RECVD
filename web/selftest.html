@@ -87,7 +87,7 @@ for (const id of modes) {
       `<tr><td>${G.name}</td><td>${name}</td><td>${r.same ? '성공 ✔' : '실패 ✘'}</td><td>${r.frames}</td><td>${((r.ok / Math.max(1, r.ok + r.fail)) * 100).toFixed(0)}%</td><td>${r.ms.toFixed(0)} ms</td><td>${(r.perFrame / 1024).toFixed(1)} KB</td></tr>`);
   }
 }
-document.title = 'CIMX 자체 점검 — 완료';
+document.title = 'RECVD 자체 점검 — 완료';
 </script>
 </body>
 </html>
