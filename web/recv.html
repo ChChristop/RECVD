@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RECVD 수신</title>
+<style>
+  :root { --bg: #111110; --fg: #f0f0ec; --muted: #a3a39c; --acc: #7aa2ff; --ok: #4cc38a; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
+  #wrap { position: relative; width: 100%; height: 100%; overflow: hidden; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #guide { position: absolute; inset: 6% 4%; border: 2px dashed rgba(255,255,255,.35); border-radius: 6px; pointer-events: none; }
+  #panel { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); background: linear-gradient(transparent, rgba(0,0,0,.85) 30%); }
+  #bar { height: 8px; background: rgba(255,255,255,.15); border-radius: 4px; overflow: hidden; margin: 6px 0; }
+  #bar > div { height: 100%; width: 0; background: var(--acc); transition: width .2s; }
+  #bar.done > div { background: var(--ok); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+  .muted { color: var(--muted); }
+  button, a.btn { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid rgba(255,255,255,.3); background: rgba(0,0,0,.4); color: var(--fg); text-decoration: none; }
+  button.primary, a.btn { background: var(--acc); border-color: var(--acc); color: #000; }
+  input[type=range] { width: 140px; }
+  #start { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 18px; padding: 14px 28px; }
+  #stats { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="v" playsinline muted></video>
+  <div id="guide"></div>
+  <button id="start" class="primary">카메라 시작</button>
+  <div id="panel">
+    <div class="row"><b id="title">대기 중</b><span id="rate" class="muted"></span></div>
+    <div id="bar"><div></div></div>
+    <div id="stats" class="muted">휴대폰을 가로로 들고 화면 전체가 점선 안에 들어오게 맞추세요.</div>
+    <div class="row" id="ctrls" style="margin-top:6px"></div>
+    <div class="row" id="save" style="margin-top:6px"></div>
+  </div>
+</div>
+<script type="module">
+import { parseStripeData } from '../core/codec.js';
+import { FountainDecoder } from '../core/fountain.js';
+import { unpack } from '../core/container.js';
+import { geometry } from '../core/layout.js';
+
+const $ = (id) => document.getElementById(id);
+const video = $('v');
+const qs = new URLSearchParams(location.search);
+let track = null, fd = null, fileKey = '', G = null, tStart = 0, finished = false;
+const agg = { frames: 0, found: 0, ok: 0, fail: 0, dup: 0, ms: 0, comb: 0, tm: {}, tmN: 0, grabMs: 0, t0: performance.now() };
+let engine = '확인 중';
+
+// Workers are frame-parallel (each decodes whole frames). With the GPU path the shaders do
+// the heavy lifting, so two workers are enough to keep the pipeline full.
+const wantGpu = qs.get('cpu') !== '1';
+const workers = [];
+const cpuWorkers = () => Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1));
+function spawn(n, gpu) {
+  for (let w = 0; w < n; w++) {
+    const wk = new Worker('./recv-worker.js', { type: 'module' });
+    wk.busy = true;
+    wk.onmessage = (e) => {
+      if (e.data.ready) {
+        wk.busy = false;
+        if (w === 0) {
+          engine = e.data.gpu ? `GPU (${e.data.gpu})` : 'CPU';
+          if (gpu && !e.data.gpu) { workers.forEach((x) => x.terminate()); workers.length = 0; spawn(cpuWorkers(), false); }
+        }
+        return;
+      }
+      wk.busy = false;
+      onResult(e.data);
+    };
+    wk.postMessage({ init: true, gpu });
+    workers.push(wk);
+  }
+}
+// field test: 2 GPU workers topped out at ~10 decoded frames/s on an S26 Ultra while the CPU
+// side (finder search, RS, clustering) left cores idle -> default 3; ?workers=N to experiment
+spawn(+(qs.get('workers') || (wantGpu ? 3 : cpuWorkers())), wantGpu);
+
+function onResult({ packets, stats }) {
+  window.__last = stats;
+  agg.frames++; agg.ms += stats.total; agg.queued = (agg.queued || 0) + (stats.queued || 0);
+  if (stats.tm) { agg.tmN++; for (const k in stats.tm) agg.tm[k] = (agg.tm[k] || 0) + stats.tm[k]; }
+  if (stats.found) agg.found++;
+  agg.ok += stats.ok; agg.fail += stats.fail; agg.dup += stats.dup; agg.comb += stats.combined;
+  for (const p of packets) {
+    const g = geometry(p.mode);
+    const h = parseStripeData(g, new Uint8Array(p.data));
+    if (!h || finished) continue;
+    const key = `${h.mode}:${h.fileId}:${h.totalLen}`;
+    if (key !== fileKey) { fileKey = key; G = g; fd = new FountainDecoder(h.totalLen, g.PAYLOAD); tStart = performance.now(); }
+    if (fd.add(h.seq, h.payload)) finish();
+  }
+  ui(stats);
+}
+
+function ui(st) {
+  if (fd && !finished) {
+    const sec = (performance.now() - tStart) / 1000;
+    $('title').textContent = `수신 중 ${(fd.progress * 100).toFixed(0)}% · ${G.name}`;
+    $('bar').firstElementChild.style.width = `${fd.progress * 100}%`;
+    $('rate').textContent = `${(fd.unique * G.PAYLOAD / 1024 / Math.max(sec, 0.1)).toFixed(0)} KB/s · ${fd.unique}/${fd.K} 패킷 · ${$('title').dataset.hint ?? ''}`;
+  }
+  const tot = agg.ok + agg.fail;
+  // framing hint: the code itself (not the whole monitor) should fill the view
+  if (st.found && st.scale) {
+    const s = st.scale;
+    $('title').dataset.hint = s < 1.3 ? `더 가까이 (화소 비율 ${s.toFixed(2)}, 1.4 이상 권장)` : `화소 비율 ${s.toFixed(2)}`;
+    if (!fd && !finished) $('rate').textContent = $('title').dataset.hint; // never overwrite the final result
+  }
+  $('stats').textContent = `${st.W}×${st.H} · ${engine} · 인식 ${agg.found}/${agg.frames} · 마커 ${st.markers ?? 0} · 띠 성공 ${tot ? (agg.ok / tot * 100).toFixed(0) : 0}% (합성 ${agg.comb}) · 중복 ${agg.dup} · 프레임당 ${(agg.ms / Math.max(1, agg.frames)).toFixed(0)}ms × 작업자 ${workers.length}`;
+}
+
+async function finish() {
+  finished = true;
+  const sec = (performance.now() - tStart) / 1000;
+  const box = fd.result();
+  $('bar').classList.add('done');
+  $('bar').firstElementChild.style.width = '100%';
+  try {
+    const { name, data } = await unpack(box);
+    $('title').textContent = `완료: ${name}`;
+    $('rate').textContent = `${(data.length / 1024).toFixed(1)} KB · ${sec.toFixed(1)}초 · 평균 ${(box.length / 1024 / sec).toFixed(0)} KB/s (전송량 기준)`;
+    const url = URL.createObjectURL(new Blob([data]));
+    $('save').innerHTML = '';
+    const a = Object.assign(document.createElement('a'), { href: url, download: name, className: 'btn', textContent: '파일 저장' });
+    const again = Object.assign(document.createElement('button'), { textContent: '다시 받기', onclick: reset });
+    $('save').append(a, again);
+  } catch (err) {
+    $('title').textContent = '복원 실패: ' + err.message;
+  }
+}
+function reset() { finished = false; fd = null; fileKey = ''; $('save').innerHTML = ''; $('bar').classList.remove('done'); $('title').textContent = '대기 중'; }
+
+let lastSent = -1;
+async function pump(now, meta) {
+  const id = meta?.presentedFrames ?? -2;
+  if (video.readyState >= 2 && !finished && id !== lastSent) {
+    const wk = workers.find((w) => !w.busy);
+    if (wk) {
+      wk.busy = true; lastSent = id;
+      try {
+        const tg = performance.now();
+        const bmp = await createImageBitmap(video);
+        agg.grabMs += performance.now() - tg;
+        wk.postMessage({ bitmap: bmp, sent: performance.timeOrigin + performance.now() }, [bmp]);
+      } catch { wk.busy = false; }
+    }
+  }
+  if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(pump);
+  else requestAnimationFrame(pump);
+}
+
+function addSlider(label, cap, value, set) {
+  const span = document.createElement('label');
+  span.innerHTML = `${label} <input type="range" min="${cap.min}" max="${cap.max}" step="${cap.step || (cap.max - cap.min) / 100}" value="${value}">`;
+  $('ctrls').append(span);
+  span.querySelector('input').oninput = (e) => set(+e.target.value);
+  return span.querySelector('input');
+}
+const btn = (text, fn) => { const b = Object.assign(document.createElement('button'), { textContent: text, onclick: fn }); $('ctrls').append(b); return b; };
+
+// Short exposure is the main defence against hand-shake blur: the screen is bright,
+// so ~1-2 ms is enough. Applied automatically when the camera allows manual exposure;
+// otherwise negative exposure compensation pushes auto-exposure toward faster shutters.
+async function setupControls() {
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  const set = track.getSettings();
+  // keep size and frame rate in every call: applyConstraints replaces the whole constraint set,
+  // and Chrome then reopens the camera in another mode (seen: 3648x2052@50 -> 4080x2296@30)
+  const base = { width: { exact: set.width }, height: { exact: set.height }, frameRate: { ideal: set.frameRate } };
+  const apply = (c) => track.applyConstraints({ ...base, advanced: [c] }).then(() => true, () => false);
+  const notes = [];
+  if (caps.zoom) addSlider('줌', caps.zoom, set.zoom ?? caps.zoom.min, (v) => apply({ zoom: v }));
+  if (caps.exposureMode?.includes('manual') && caps.exposureTime) {
+    const et = caps.exposureTime; // units of 100 µs
+    const short = Math.max(et.min, Math.min(et.max, 15)); // 1.5 ms
+    const c = { exposureMode: 'manual', exposureTime: short };
+    if (caps.iso) c.iso = Math.max(caps.iso.min, Math.min(caps.iso.max, 800)); // field test: ISO 800 beat 1600 (less noise/clipping)
+    const okExp = await apply(c);
+    notes.push(okExp ? `노출 ${(short / 10).toFixed(1)}ms 고정` : '노출 고정 실패');
+    const sl = addSlider('노출', et, short, (v) => apply({ exposureMode: 'manual', exposureTime: v }));
+    sl.title = '짧을수록 흔들림에 강하고 어두워집니다';
+    btn('자동 노출', () => apply({ exposureMode: 'continuous' }));
+  } else if (caps.exposureCompensation) {
+    const ec = caps.exposureCompensation;
+    const v = Math.max(ec.min, Math.min(ec.max, -1));
+    if (await apply({ exposureCompensation: v })) notes.push(`노출 보정 ${v}EV (수동 노출 미지원)`);
+    addSlider('노출 보정', ec, v, (x) => apply({ exposureCompensation: x }));
+  } else notes.push('이 브라우저는 노출 제어를 지원하지 않음');
+  if (caps.focusMode?.includes('manual') || caps.focusMode?.includes('single-shot')) {
+    btn('초점 고정', () => apply({ focusMode: caps.focusMode.includes('single-shot') ? 'single-shot' : 'manual' }));
+  }
+  if (caps.whiteBalanceMode?.includes('manual')) btn('화이트밸런스 고정', () => apply({ whiteBalanceMode: 'manual' }));
+  return notes;
+}
+
+// remote inspection hook (read over Chrome remote debugging during field tests)
+window.cimxDebug = () => ({
+  engine, workers: workers.length, agg: { ...agg }, finished,
+  fountain: fd ? { mode: G?.id, K: fd.K, unique: fd.unique, known: fd.nKnown, sec: (performance.now() - tStart) / 1000 } : null,
+  settings: track?.getSettings?.(), caps: track?.getCapabilities?.(),
+  title: $('title').textContent, rate: $('rate').textContent, stats: $('stats').textContent,
+  last: window.__last,
+});
+
+$('start').onclick = async () => {
+  $('start').remove();
+  try {
+    // Field test (S26 Ultra): this gives 3648x2052 @ 50 fps, which worked better in practice
+    // than forcing 4080x2296 @ 30 fps. ?res=WxH forces an exact size for experiments.
+    // Chrome's choice for "ideal" constraints is not stable between sessions (it also returned
+    // 4080x2296@30), and the frame rate cannot be raised on a live track, so pin it at open.
+    const force = (qs.get('res') || '').match(/^(\d+)x(\d+)$/);
+    const [rw, rh] = force ? [+force[1], +force[2]] : [3648, 2052];
+    let stream = null;
+    // right after a reload the camera may still be held by the old page: retry before falling back
+    for (let tries = 0; tries < 5 && !stream; tries++) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+          video: { facingMode: { ideal: 'environment' }, width: { exact: rw }, height: { exact: rh }, frameRate: { min: force ? 1 : 45, ideal: 50 } } });
+      } catch { await new Promise((r) => setTimeout(r, 700)); }
+    }
+    if (!stream) {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 60 } } });
+    }
+    video.srcObject = stream;
+    await video.play();
+    track = stream.getVideoTracks()[0];
+    const notes = await setupControls();
+    const s = track.getSettings();
+    $('stats').textContent = `카메라 ${s.width}×${s.height} @ ${s.frameRate ?? '?'}fps · ${engine} · ${notes.join(' · ')}` + (s.width < 3000 ? ' — 4K가 아니면 손으로 들고 찍을 때 인식률이 낮습니다.' : '');
+    pump();
+  } catch (err) {
+    $('stats').textContent = '카메라를 열 수 없습니다: ' + err.message + (isSecureContext ? '' : ' (https 또는 localhost에서만 카메라가 동작합니다)');
+  }
+};
+</script>
+</body>
+</html>

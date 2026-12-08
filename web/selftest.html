@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RECVD 자체 점검</title>
+<style>
+  :root { --bg: #f4f4f2; --fg: #1d1d1b; --muted: #6b6b66; --line: #d8d8d2; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161614; --fg: #ececE8; --muted: #9a9a94; --line: #34342f; } }
+  body { margin: 0; padding: 24px 16px; font: 15px/1.6 system-ui, "Malgun Gothic", sans-serif; background: var(--bg); color: var(--fg); }
+  main { max-width: 900px; margin: 0 auto; }
+  p { color: var(--muted); }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: right; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  .wrap { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+<h1>RECVD 자체 점검</h1>
+<p>송신 프레임을 4K "가상 카메라"(회전·축소·흐림)로 다시 그려 수신 작업자에 넣고, 파일 복원과 디코딩 속도를 CPU/GPU 경로별로 잽니다. 실제 카메라 노이즈·렌즈 왜곡은 없습니다.</p>
+<p id="env"></p>
+<div class="wrap"><table><thead><tr><th>프레임</th><th>엔진</th><th>복원</th><th>표시 프레임</th><th>띠 성공</th><th>프레임당 디코딩</th><th>화면당 데이터</th></tr></thead><tbody id="rows"></tbody></table></div>
+</main>
+<script type="module">
+import { FrameSource } from '../core/sender.js';
+import { pack, unpack } from '../core/container.js';
+import { parseStripeData } from '../core/codec.js';
+import { FountainDecoder } from '../core/fountain.js';
+import { MODES, geometry } from '../core/layout.js';
+
+const qs = new URLSearchParams(location.search);
+const modes = qs.get('mode') ? [+qs.get('mode')] : MODES.map((m) => m.id);
+const data = new Uint8Array(+(qs.get('size') ?? 250000));
+for (let i = 0; i < data.length; i += 65536) crypto.getRandomValues(data.subarray(i, Math.min(data.length, i + 65536)));
+const box = await pack('selftest.bin', data);
+
+function worker(gpu) {
+  return new Promise((res) => {
+    const w = new Worker('./recv-worker.js', { type: 'module' });
+    w.onmessage = (e) => res({ w, gpu: e.data.gpu, err: e.data.err });
+    w.postMessage({ init: true, gpu });
+  });
+}
+
+const CW = 3840, CH = 2160;
+const cam = new OffscreenCanvas(CW, CH), cctx = cam.getContext('2d');
+async function run(G, eng) {
+  const src = new FrameSource(box, G.id);
+  const img = new ImageData(G.W, G.H);
+  const fr = new OffscreenCanvas(G.W, G.H), fctx = fr.getContext('2d');
+  let fd = null, frames = 0, ms = 0, ok = 0, fail = 0;
+  const scale = (1.8 * 1920) / G.W;
+  while (!(fd && fd.done) && frames < 60) {
+    src.next(img.data);
+    fctx.putImageData(img, 0, 0);
+    cctx.setTransform(1, 0, 0, 1, 0, 0);
+    cctx.fillStyle = '#222'; cctx.fillRect(0, 0, CW, CH);
+    cctx.filter = 'blur(0.9px)';
+    cctx.translate(CW / 2, CH / 2); cctx.rotate((3 * Math.PI) / 180); cctx.scale(scale, scale);
+    cctx.drawImage(fr, -G.W / 2, -G.H / 2);
+    const bmp = cam.transferToImageBitmap();
+    const r = await new Promise((res) => { eng.w.onmessage = (e) => res(e.data); eng.w.postMessage({ bitmap: bmp }, [bmp]); });
+    frames++; ms += r.stats.total; ok += r.stats.ok; fail += r.stats.fail;
+    for (const p of r.packets) {
+      const h = parseStripeData(geometry(p.mode), new Uint8Array(p.data));
+      if (!h) continue;
+      if (!fd) fd = new FountainDecoder(h.totalLen, G.PAYLOAD);
+      fd.add(h.seq, h.payload);
+    }
+  }
+  let same = false;
+  if (fd && fd.done) { const out = await unpack(fd.result()); same = out.data.length === data.length && out.data.every((v, i) => v === data[i]); }
+  return { frames, ms: ms / frames, ok, fail, same, perFrame: fd && fd.done ? box.length / frames : 0 };
+}
+
+const cpu = await worker(false), gpu = await worker(true);
+document.getElementById('env').textContent = `GPU: ${gpu.gpu ?? '사용 불가 ' + (gpu.err ?? '')} · 파일 ${(box.length / 1024).toFixed(0)} KB · 가상 카메라 ${CW}×${CH}`;
+const engines = [['CPU', cpu]];
+if (gpu.gpu) engines.push(['GPU', gpu]);
+for (const id of modes) {
+  const G = geometry(id);
+  for (const [name, eng] of engines) {
+    const r = await run(G, eng);
+    document.getElementById('rows').insertAdjacentHTML('beforeend',
+      `<tr><td>${G.name}</td><td>${name}</td><td>${r.same ? '성공 ✔' : '실패 ✘'}</td><td>${r.frames}</td><td>${((r.ok / Math.max(1, r.ok + r.fail)) * 100).toFixed(0)}%</td><td>${r.ms.toFixed(0)} ms</td><td>${(r.perFrame / 1024).toFixed(1)} KB</td></tr>`);
+  }
+}
+document.title = 'CIMX 자체 점검 — 완료';
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+{
+  "name": "cimx",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Full-screen 16:9 color icon barcode for screen-to-phone file transfer (cimbar-inspired)",
+  "scripts": {
+    "serve": "node server.js",
+    "test": "node test/unit.js && node test/sim.js"
+  }
+}

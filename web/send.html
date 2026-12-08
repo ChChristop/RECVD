@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RECVD 송신</title>
+<style>
+  :root { --bg: #f4f4f2; --fg: #1d1d1b; --muted: #6b6b66; --line: #d8d8d2; --acc: #2457d6; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161614; --fg: #ececE8; --muted: #9a9a94; --line: #34342f; --acc: #7aa2ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, "Malgun Gothic", sans-serif; background: var(--bg); color: var(--fg); }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 20px; color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 12px 0; }
+  label { color: var(--muted); }
+  button, select, input[type=file] { font: inherit; }
+  button { padding: 8px 16px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  #drop { border: 2px dashed var(--line); border-radius: 12px; padding: 28px; text-align: center; color: var(--muted); }
+  #drop.over { border-color: var(--acc); color: var(--acc); }
+  table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+  td { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  .warn { color: #c0392b; }
+  #stage { position: fixed; inset: 0; background: #fff; display: none; align-items: center; justify-content: center; cursor: none; }
+  #stage.on { display: flex; }
+  #stage canvas { width: 100vw; height: 100vh; object-fit: contain; image-rendering: pixelated; }
+  #hint { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,.6); color: #fff; padding: 4px 12px; border-radius: 6px; font-size: 13px; transition: opacity 1s; }
+</style>
+</head>
+<body>
+<main>
+  <h1>RECVD 송신기</h1>
+  <p class="sub">화면 전체(최대 2560×1440)를 컬러 기호 코드로 채워 휴대폰 카메라로 파일을 보냅니다.</p>
+  <div id="drop">파일을 여기에 끌어 놓거나 <input type="file" id="file"></div>
+  <div class="row">
+    <label for="mode">프레임</label>
+    <select id="mode" autocomplete="off"></select>
+  </div>
+  <div class="row">
+    <label for="fps">화면 전환</label>
+    <select id="fps" autocomplete="off"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>24</option><option>30</option></select>
+    <label>fps</label>
+    <button class="primary" id="start" disabled>전체 화면으로 송신 시작</button>
+  </div>
+  <table id="info"></table>
+  <p class="sub" style="margin-top:16px">빠르게 깜빡이는 화면입니다. 광과민성 발작 위험이 있는 분은 사용하지 마세요. 전체 화면에서 Esc로 종료합니다.</p>
+  <p id="scr" class="sub"></p>
+</main>
+<div id="stage"><canvas id="cv" width="1920" height="1080"></canvas><div id="hint">Esc: 종료</div></div>
+<script type="module">
+import { FrameSource } from '../core/sender.js';
+import { pack } from '../core/container.js';
+import { MODES, geometry, bestModeFor } from '../core/layout.js';
+
+const $ = (id) => document.getElementById(id);
+let src = null, running = false, box = null, fname = '', rawLen = 0, t0 = 0;
+const cv = $('cv');
+const ctx = cv.getContext('2d', { alpha: false });
+let img = null;
+
+const kb = (n) => (n / 1024).toFixed(1) + ' KB';
+function info(rows) { $('info').innerHTML = rows.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join(''); }
+const phys = () => [Math.round(screen.width * devicePixelRatio), Math.round(screen.height * devicePixelRatio)];
+
+// mode selector: auto-pick the largest frame this screen shows at an integer scale
+const [sw, sh] = phys();
+const auto = bestModeFor(sw, sh);
+$('mode').innerHTML = MODES.map((m) => `<option value="${m.id}" ${m.id === auto.id ? 'selected' : ''}>${m.name}${m.id === auto.id ? ' — 자동' : ''}</option>`).join('');
+
+function screenCheck() {
+  const G = geometry(+$('mode').value);
+  const [w, h] = phys();
+  const fit = Math.min(w / G.W, h / G.H);
+  const ok = Math.abs(fit - Math.round(fit)) < 0.01 && fit >= 1;
+  $('scr').innerHTML = `화면 ${w}×${h} 물리 픽셀 (배율 ${devicePixelRatio}). ` + (ok ? `전체 화면에서 ${Math.round(fit)}:1 정수 배율로 선명하게 표시됩니다.` :
+    `<span class="warn">${G.W}×${G.H} 프레임이 이 화면에서 정수 배율이 아니라 확대·축소됩니다(${fit.toFixed(2)}배). 인식률이 떨어질 수 있습니다.</span>`);
+}
+
+function refresh() {
+  screenCheck();
+  if (!box) return;
+  const G = geometry(+$('mode').value);
+  src = new FrameSource(box, G.id);
+  cv.width = G.W; cv.height = G.H;
+  img = new ImageData(G.W, G.H);
+  const fps = +$('fps').value;
+  info([
+    ['파일', `${fname} (${kb(rawLen)})`],
+    ['압축 후 전송량', kb(box.length)],
+    ['프레임', `${G.name}, 띠 ${G.NSTRIPES}개`],
+    ['패킷 수 (K)', src.K],
+    ['화면당 데이터', kb(G.BYTES_PER_FRAME)],
+    ['이론 최대 속도', `${kb(G.BYTES_PER_FRAME * fps)}/s`],
+    ['예상 최소 시간', `${(src.K / G.NSTRIPES / fps).toFixed(1)} 초 (손실 없을 때)`],
+  ]);
+  $('start').disabled = false;
+}
+screenCheck();
+$('mode').onchange = refresh;
+$('fps').onchange = refresh;
+
+async function load(f) {
+  const data = new Uint8Array(await f.arrayBuffer());
+  box = await pack(f.name, data);
+  fname = f.name; rawLen = data.length;
+  refresh();
+}
+$('file').onchange = (e) => e.target.files[0] && load(e.target.files[0]);
+const drop = $('drop');
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) load(e.dataTransfer.files[0]); };
+
+function prepare() { if (!calib || !prepared) { src.next(img.data); prepared = true; } }
+
+// Calibration mode (?calib=1): one static, deterministic frame (fixed data + fileId) so a
+// camera capture can be compared cell by cell with the exact frame shown.
+const calib = new URLSearchParams(location.search).get('calib') === '1';
+let prepared = false;
+if (calib) {
+  let a = 12345;
+  box = Uint8Array.from({ length: 200000 }, () => { a = (Math.imul(a, 1103515245) + 12345) >>> 0; return a >>> 24; });
+  fname = 'calibration'; rawLen = box.length;
+  refresh();
+  src = new FrameSource(box, +$('mode').value, 0x1234);
+  $('mode').onchange = () => { refresh(); src = new FrameSource(box, +$('mode').value, 0x1234); prepared = false; };
+  document.querySelector('h1').textContent = 'CIMX 송신기 — 보정용 고정 화면';
+}
+
+// report display facts to the dev server log (field diagnostics)
+function report(ev) {
+  if (!/^(localhost|127.0.0.1)$/.test(location.hostname)) return; // dev server only
+  const r = cv.getBoundingClientRect();
+  const body = { ev, calib, mode: +$('mode').value, screen: [screen.width, screen.height], dpr: devicePixelRatio,
+    inner: [innerWidth, innerHeight], canvas: [cv.width, cv.height], rect: [r.width, r.height], seq: src?.seq, fps: +$('fps').value, fullscreen: !!document.fullscreenElement };
+  fetch('/log', { method: 'POST', body: JSON.stringify(body) }).catch(() => {});
+}
+setInterval(() => running && report('tick'), 2000);
+
+function loop(ts) {
+  if (!running) return;
+  const iv = 1000 / +$('fps').value;
+  if (ts - t0 >= iv - 2) {
+    t0 = ts;
+    ctx.putImageData(img, 0, 0);
+    prepare(); // render next frame while this one is displayed
+  }
+  requestAnimationFrame(loop);
+}
+
+$('start').onclick = async () => {
+  $('stage').classList.add('on');
+  try { await $('stage').requestFullscreen(); } catch {}
+  $('hint').style.opacity = 1; setTimeout(() => ($('hint').style.opacity = 0), 1500);
+  prepare();
+  running = true; t0 = 0;
+  requestAnimationFrame(loop);
+  setTimeout(() => report('start'), 500);
+};
+function stop() { running = false; $('stage').classList.remove('on'); }
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) stop(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') stop(); });
+</script>
+</body>
+</html>

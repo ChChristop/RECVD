@@ -1,0 +1,12 @@
+# field-test captures and logs (camera photos of the room, large files)
+testdata/
+# local tooling
+.claude/
+node_modules/
+# phone field-test helpers (need adb + Chrome remote debugging)
+test/phone.js
+test/grab.js
+test/capsweep.js
+test/sweep.js
+test/focus.js
+test/stages.js
