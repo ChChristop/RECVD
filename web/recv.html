@@ -135,6 +135,7 @@ async function finish() {
 function reset() { finished = false; fd = null; fileKey = ''; $('save').innerHTML = ''; $('bar').classList.remove('done'); $('title').textContent = '대기 중'; }
 
 let lastSent = -1;
+const useVF = typeof VideoFrame !== 'undefined' && qs.get('vf') !== '0';
 async function pump(now, meta) {
   const id = meta?.presentedFrames ?? -2;
   if (video.readyState >= 2 && !finished && id !== lastSent) {
@@ -143,7 +144,8 @@ async function pump(now, meta) {
       wk.busy = true; lastSent = id;
       try {
         const tg = performance.now();
-        const bmp = await createImageBitmap(video);
+        // VideoFrame avoids an extra full-frame copy where supported (?vf=0 to disable)
+        const bmp = useVF ? new VideoFrame(video) : await createImageBitmap(video);
         agg.grabMs += performance.now() - tg;
         wk.postMessage({ bitmap: bmp, sent: performance.timeOrigin + performance.now() }, [bmp]);
       } catch { wk.busy = false; }

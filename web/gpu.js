@@ -184,7 +184,7 @@ export class GpuBackend {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    this.W = image.width ?? image.displayWidth; this.H = image.height ?? image.displayHeight;
+    this.W = image.displayWidth ?? image.width; this.H = image.displayHeight ?? image.height;
   }
 
   // float (or byte) render targets cached by key
@@ -245,12 +245,13 @@ export class GpuBackend {
     return { img, w, h, f };
   }
 
-  markerNcc(G, h, R) {
+  // pred: optional per-marker predicted offsets [ox, oy] (camera px) added to the homography
+  markerNcc(G, h, R, pred = null) {
     const gl = this.gl, NM = G.MARKERS.length, S = 2 * R + 1;
     const mp = new Float32Array(NM * 2 * 4);
     G.MARKERS.forEach((m, i) => {
       const [u, v, ux, uy, vx, vy] = mapPoint(h, m.x, m.y);
-      mp.set([u, v, ux, uy], i * 4); mp.set([vx, vy, 0, 0], (NM + i) * 4);
+      mp.set([u + (pred ? pred[i * 2] : 0), v + (pred ? pred[i * 2 + 1] : 0), ux, uy], i * 4); mp.set([vx, vy, 0, 0], (NM + i) * 4);
     });
     const mtex = this.floatTex(mp, NM, 2);
     const SW = (S + 3) >> 2;

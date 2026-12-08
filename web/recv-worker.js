@@ -13,7 +13,7 @@ self.onmessage = (e) => {
     return;
   }
   const { bitmap } = msg;
-  const W = bitmap.width, H = bitmap.height;
+  const W = bitmap.displayWidth ?? bitmap.width, H = bitmap.displayHeight ?? bitmap.height; // VideoFrame or ImageBitmap
   const t = performance.now();
   let r;
   if (gpu) {

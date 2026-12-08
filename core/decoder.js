@@ -135,10 +135,18 @@ export class FrameDecoder {
     this.lastCorners = found && pickMode(found, this.geoms) ? found.pts : null;
     this.lap('corners');
     return this.finish(found, t0, (G, h) => {
-      // no neighbour prediction on the GPU (all markers searched at once), so a wide window
-      const R = 30, S = 2 * R + 1;
-      const grids = gpu.markerNcc(G, h, R); this.lap('mark');
-      this.locateMarkers(G, h, (m) => peakFromGrid(grids.subarray(m * S * S, (m + 1) * S * S), R), false); this.lap('locate');
+      // Marker search: the distortion field barely changes between frames, so search a small
+      // window around last frame's marker positions; a wide search (no prediction) only on the
+      // first frame, after a mode change, or when the previous frame decoded poorly.
+      const prev = this.markerPred && this.markerPred.G === G && !this.wideNext ? this.markerPred.off : null;
+      const R = prev ? 6 : 30, S = 2 * R + 1;
+      const grids = gpu.markerNcc(G, h, R, prev); this.lap('mark');
+      this.locateMarkers(G, h, (m) => {
+        const r = peakFromGrid(grids.subarray(m * S * S, (m + 1) * S * S), R);
+        if (prev) { r.dx += prev[m * 2]; r.dy += prev[m * 2 + 1]; }
+        return r;
+      }, false); this.lap('locate');
+      this.wideSearch = !prev;
       const soft = gpu.cells(G, h, this.coarse); this.lap('cells');
       return (s) => {
         const g = G.STRIPES[s], n = g.n;
@@ -184,6 +192,9 @@ export class FrameDecoder {
       }
     }
     stats.ms = performance.now() - t0;
+    // a poor frame (or no code found) forces a wide marker search next time
+    this.wideNext = !stats.found || stats.fail > stats.ok + stats.dup || (stats.markers || 0) < (this.G ? this.G.MARKERS.length / 2 : 0);
+    stats.wide = !!this.wideSearch;
     if (this.tm) { stats.tm = this.tm; this.tm = null; }
     return { packets: out, stats };
   }
@@ -286,6 +297,13 @@ export class FrameDecoder {
       gox[gy * gw + gx] = fx + rx; goy[gy * gw + gx] = fy + ry;
     }
     this.coarse = { gw, gh, ox: gox, oy: goy };
+    // per-marker fitted offsets (field value at each marker): prediction for the next frame
+    const mpred = new Float32Array(MARKERS.length * 2);
+    MARKERS.forEach((m, q) => {
+      const [fx, fy] = polyEval(fit, nx(m.x), ny(m.y));
+      mpred[q * 2] = fx + resX[q]; mpred[q * 2 + 1] = fy + resY[q];
+    });
+    this.markerPred = { G, off: mpred };
     const N = G.COLS * G.ROWS;
     const cox = new Float32Array(N), coy = new Float32Array(N);
     for (let r = 0; r < G.ROWS; r++) {
