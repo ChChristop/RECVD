@@ -1,6 +1,6 @@
 // Stripe <-> bytes <-> cells. All functions take a geometry G (see layout.geometry).
 import { NSYM, HEADER, MAGIC, VERSION } from './layout.js';
-import { rsEncode, rsDecode } from './rs.js';
+import { rsEncode, rsDecode, rsIsClean } from './rs.js';
 import { crc32, writeU32, readU32 } from './util.js';
 
 const headerCrc = (b, P) => {
@@ -69,6 +69,7 @@ export function decodeStripe(G, s, sym, col, sConf, cConf, eraseTh = 0.2) {
     const L = g.lens[j];
     const cw = new Uint8Array(L), cf = new Float32Array(L);
     for (let i = 0; i < L; i++) { cw[i] = B[i * g.m + j]; cf[i] = C[i * g.m + j]; }
+    if (rsIsClean(cw, NSYM)) { out.set(cw.subarray(0, L - NSYM), off); off += L - NSYM; continue; }
     const order = Array.from({ length: L }, (_, i) => i).sort((a, b) => cf[a] - cf[b]);
     const below = order.filter((i) => cf[i] < eraseTh);
     // never erase all parity: keep >= 6 symbols of redundancy as a check

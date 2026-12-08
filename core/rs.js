@@ -139,6 +139,18 @@ function correctErrata(msg, synd, errPos) {
   return out;
 }
 
+/** True when all syndromes are zero (codeword clean). Fast path, typed arrays only. */
+export function rsIsClean(cw, nsym) {
+  const n = cw.length;
+  for (let i = 0; i < nsym; i++) {
+    const lx = i % 255; // log of x = 2^i
+    let y = cw[0];
+    for (let k = 1; k < n; k++) y = (y === 0 ? 0 : EXP[LOG[y] + lx]) ^ cw[k];
+    if (y !== 0) return false;
+  }
+  return true;
+}
+
 /**
  * Decode codeword (data || parity). erasePos: indices known to be unreliable.
  * Returns data bytes (Uint8Array) or null when uncorrectable.

@@ -129,7 +129,11 @@ export class FrameDecoder {
     const t0 = performance.now();
     this.tm = {}; this.lap('start');
     const down = gpu.minDown(); this.lap('down');
-    const found = findCornersDown(down.img, down.w, down.h, down.f); this.lap('corners');
+    // search near the previous frame's corners first (cheap), full search as fallback
+    let found = this.lastCorners ? findCornersDown(down.img, down.w, down.h, down.f, this.lastCorners) : null;
+    if (!found || !pickMode(found, this.geoms)) found = findCornersDown(down.img, down.w, down.h, down.f);
+    this.lastCorners = found && pickMode(found, this.geoms) ? found.pts : null;
+    this.lap('corners');
     return this.finish(found, t0, (G, h) => {
       // no neighbour prediction on the GPU (all markers searched at once), so a wide window
       const R = 30, S = 2 * R + 1;
@@ -138,13 +142,13 @@ export class FrameDecoder {
       const soft = gpu.cells(G, h, this.coarse); this.lap('cells');
       return (s) => {
         const g = G.STRIPES[s], n = g.n;
-        const corr = new Float32Array(n * 8), rgb = new Float32Array(n * CN);
+        const corr = new Float32Array(n * 8), q = new Float32Array(n * 3);
         for (let k = 0; k < n; k++) {
           const gi = g.cells[k];
           corr.set(soft.corr.subarray(gi * 8, gi * 8 + 8), k * 8);
-          rgb.set(soft.rgb.subarray(gi * CN, gi * CN + CN), k * CN);
+          q.set(soft.q.subarray(gi * 3, gi * 3 + 3), k * 3);
         }
-        return { corr, rgb };
+        return { corr, q }; // GPU path delivers colour slopes directly
       };
     });
   }
@@ -384,7 +388,7 @@ export class FrameDecoder {
 
   // seg: optional per-cell segment index (colour clustering runs per segment, since the
   // camera's colour response varies across the screen)
-  hard(n, corr, rgb, seg = null, nseg = 1) {
+  hard(n, corr, rgb, seg = null, nseg = 1, qIn = null) {
     const sym = new Uint8Array(n), col = new Uint8Array(n);
     const sConf = new Float32Array(n), cConf = new Float32Array(n);
     const q = new Float32Array(n * 3);
@@ -396,7 +400,8 @@ export class FrameDecoder {
       }
       sym[k] = mb * 2 + (corr[k * 8 + mb] < 0 ? 1 : 0);
       sConf[k] = (b1 - b2) / (b1 + 1e-3);
-      // slope of each channel vs min channel: K ~ (1,1,1), R ~ (0,1,1), G ~ (1,0,1), B ~ (1,1,0)
+      // slope of each channel vs min channel: K ~ (1,1,1), R ~ (0,1,1), M ~ (0,1,0), B ~ (1,1,0)
+      if (qIn) { q[k * 3] = qIn[k * 3]; q[k * 3 + 1] = qIn[k * 3 + 1]; q[k * 3 + 2] = qIn[k * 3 + 2]; continue; }
       const o = k * CN, N = rgb[o + 8] || 1;
       const vm = N * rgb[o + 1] - rgb[o] * rgb[o];
       for (let c = 0; c < 3; c++) q[k * 3 + c] = vm > 1 ? (N * rgb[o + 5 + c] - rgb[o] * rgb[o + 2 + c]) / vm : 1;
@@ -420,7 +425,9 @@ export class FrameDecoder {
           cnt[c1]++;
           for (let j = 0; j < 3; j++) P[c1 * 3 + j] += q[k * 3 + j];
         }
-        for (let c = 0; c < 4; c++) if (cnt[c] > 8) for (let j = 0; j < 3; j++) proto[c][j] = P[c * 3 + j] / cnt[c];
+        let moved = 0;
+        for (let c = 0; c < 4; c++) if (cnt[c] > 8) for (let j = 0; j < 3; j++) { const v = P[c * 3 + j] / cnt[c]; moved = Math.max(moved, Math.abs(v - proto[c][j])); proto[c][j] = v; }
+        if (moved < 0.002) break;
       }
       for (let k = 0; k < n; k++) {
         if (!inSeg(k)) continue;
@@ -450,11 +457,12 @@ export class FrameDecoder {
     return seg;
   }
 
-  decodeStripe(G, s, { corr, rgb }) {
+  // soft: { corr, rgb } (CPU: colour regression sums) or { corr, q } (GPU: colour slopes)
+  decodeStripe(G, s, { corr, rgb = null, q = null }) {
     const { hist, lastOk } = this.st(G);
     const n = G.STRIPES[s].n;
     const seg = this.segments(G, s);
-    let hd = this.hard(n, corr, rgb, seg, NSEG);
+    let hd = this.hard(n, corr, rgb, seg, NSEG, q);
     const agree = (a, b) => { let e = 0; for (let k = 0; k < n; k++) if (a[k] === b[k]) e++; return e / n; };
     const last = lastOk.get(s);
     if (last && agree(last, hd.sym) > 0.9) return { dup: true };
@@ -463,18 +471,21 @@ export class FrameDecoder {
     if (!this.combine) return {};
     // multi-frame combining: same display frame captured again -> add soft values
     const prev = hist.get(s);
-    if (prev && agree(prev.sym, hd.sym) > 0.5) {
+    if (prev && agree(prev.sym, hd.sym) > 0.5 && !!prev.q === !!q) {
       for (let i = 0; i < corr.length; i++) prev.corr[i] += corr[i];
-      for (let i = 0; i < rgb.length; i++) prev.rgb[i] += rgb[i];
+      if (q) for (let i = 0; i < q.length; i++) prev.q[i] += q[i]; // slopes: averaged below
+      else for (let i = 0; i < rgb.length; i++) prev.rgb[i] += rgb[i]; // sums: additive
       prev.count++;
-      hd = this.hard(n, prev.corr, prev.rgb, seg, NSEG);
+      const qAvg = q ? prev.q.map((v) => v / prev.count) : null;
+      hd = this.hard(n, prev.corr, prev.rgb, seg, NSEG, qAvg);
       prev.sym = hd.sym;
       data = decodeStripe(G, s, hd.sym, hd.col, hd.sConf, hd.cConf, this.eraseTh);
       if (data) { lastOk.set(s, hd.sym); hist.delete(s); return { data, combined: true }; }
       if (prev.count >= 4) hist.delete(s);
       return {};
     }
-    hist.set(s, { corr, rgb, sym: hd.sym, count: 1 });
+    hist.set(s, { corr, rgb, q: q && Float32Array.from(q), sym: hd.sym, count: 1 });
     return {};
   }
 }
+

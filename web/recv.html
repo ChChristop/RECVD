@@ -75,9 +75,9 @@ function spawn(n, gpu) {
     workers.push(wk);
   }
 }
-// field test: 2 GPU workers topped out at ~10 decoded frames/s on an S26 Ultra while the CPU
-// side (finder search, RS, clustering) left cores idle -> default 3; ?workers=N to experiment
-spawn(+(qs.get('workers') || (wantGpu ? 3 : cpuWorkers())), wantGpu);
+// field test (S26 Ultra): 2 GPU workers = 13.1 decoded fps; 3 or 4 compete for the GPU and
+// drop to 10-11 fps. ?workers=N to experiment.
+spawn(+(qs.get('workers') || (wantGpu ? 2 : cpuWorkers())), wantGpu);
 
 function onResult({ packets, stats }) {
   window.__last = stats;

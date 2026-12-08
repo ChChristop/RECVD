@@ -25,7 +25,8 @@ function downsample(img, W, H, f) {
   return { img: d, w, h };
 }
 
-function binarize(img, w, h, r) {
+// Local-mean threshold. wins: optional [x0,x1,y0,y1] regions; pixels outside stay 0 (light).
+function binarize(img, w, h, r, wins = null) {
   const W1 = w + 1;
   const I = new Uint32Array(W1 * (h + 1));
   for (let y = 0; y < h; y++) {
@@ -33,9 +34,9 @@ function binarize(img, w, h, r) {
     for (let x = 0; x < w; x++) { row += img[y * w + x]; I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + row; }
   }
   const bin = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
+  for (const [xa, xb, ya, yb] of wins || [[0, w, 0, h]]) for (let y = ya; y < yb; y++) {
     const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
-    for (let x = 0; x < w; x++) {
+    for (let x = xa; x < xb; x++) {
       const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
       const sum = I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0];
       const mean = sum / ((x1 - x0) * (y1 - y0));
@@ -82,19 +83,33 @@ export function findCorners(mn, W, H) {
   return findCornersDown(img, w, h, f);
 }
 
-/** Same, on an image already min-channel-downsampled by factor f. */
-export function findCornersDown(img, w, h, f) {
-  const bin = binarize(img, w, h, Math.max(8, Math.round(w / 40)));
+/**
+ * Same, on an image already min-channel-downsampled by factor f.
+ * hint: previous corner positions (full-res px); if given, only windows around them are scanned.
+ */
+export function findCornersDown(img, w, h, f, hint = null) {
+  let wins = null;
+  if (hint) {
+    const r = Math.max(40, Math.round(w * 0.08));
+    wins = hint.map(([x, y]) => [Math.max(0, Math.round(x / f) - r), Math.min(w, Math.round(x / f) + r), Math.max(1, Math.round(y / f) - r), Math.min(h - 1, Math.round(y / f) + r)]);
+  }
+  const bin = binarize(img, w, h, Math.max(8, Math.round(w / 40)), wins);
   const clusters = [];
   const c = [0, 0, 0, 0, 0];
   for (let y = 1; y < h - 1; y += 2) { // every 2nd row: a finder spans ~15+ rows here
-    // run-length scan
-    let x = 0;
+    // run-length scan (restricted to the hint windows that cover this row)
+    let xs = 0, xe = w;
+    if (wins) {
+      const ws = wins.filter((q) => y >= q[2] && y < q[3]);
+      if (!ws.length) continue;
+      xs = Math.min(...ws.map((q) => q[0])); xe = Math.max(...ws.map((q) => q[1]));
+    }
+    let x = xs;
     const runs = [];
-    while (x < w) {
+    while (x < xe) {
       const v = bin[y * w + x];
       let s = x;
-      while (x < w && bin[y * w + x] === v) x++;
+      while (x < xe && bin[y * w + x] === v) x++;
       runs.push(v, s, x - s);
     }
     for (let i = 0; i + 14 < runs.length; i += 3) {
